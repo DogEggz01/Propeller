@@ -8,8 +8,6 @@ using UnityEngine;
 
 namespace JetPump
 {
-    // Thrust response, water immersion, bow-up trim and wheel throttle input.
-
     // Transient engine response, separate from the saved throttle command.
     internal sealed class PumpDrive
     {

@@ -12,9 +12,7 @@ using UnityEngine;
 
 namespace JetPump
 {
-    // Plugin setup, configuration, asset registration and persistent world state.
-
-    [BepInPlugin(Guid, "Propeller", "1.2.4")]
+    [BepInPlugin(Guid, "Propeller", "1.2.5")]
     [BepInDependency("com.nandbrew.nandcommand", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("pr0skynesis.dinghies", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("DogEggz.EconomyOverhaul", BepInDependency.DependencyFlags.SoftDependency)]
@@ -91,7 +89,7 @@ namespace JetPump
                 gameObject.AddComponent<PairingMenu>();
                 gameObject.AddComponent<PumpMarkers>();
                 Ready = true;
-                Logger.LogInfo("Propeller 1.2.4 loaded: Propeller 604 (30,000 N), controller 605, Huge Propeller 606 (800,000 N).");
+                Logger.LogInfo("Propeller 1.2.5 loaded: Propeller 604 (30,000 N), controller 605, Huge Propeller 606 (800,000 N).");
             }
             catch (Exception e)
             {
@@ -276,8 +274,12 @@ namespace JetPump
         }
         internal static int BoatId(Transform actualBoat)
         {
-            var save = actualBoat ? actualBoat.GetComponentInParent<SaveableObject>() : null;
-            return save ? save.sceneIndex : 0;
+            for (var t = actualBoat; t; t = t.parent)
+            {
+                var save = t.GetComponent<SaveableObject>();
+                if (save) return save.sceneIndex;
+            }
+            return 0;
         }
         internal static bool PairOperational(PumpItem box, out PumpItem pump)
         {
@@ -441,7 +443,13 @@ namespace JetPump
         public static bool IsPump(int kind) => kind == PumpId || kind == HugePumpId;
         public static bool IsItem(int kind) => IsPump(kind) || kind == ControllerId;
         public static float RatedThrust(int kind) => kind == HugePumpId ? 800000f : kind == PumpId ? 30000f : 0f;
-        public static string Label(PumpRecord pump) => (pump.Kind == HugePumpId ? "H.PROP " : "PROP ") + pump.Number.ToString("00");
+        private static readonly Dictionary<int, string> labels = new Dictionary<int, string>();
+        public static string Label(PumpRecord pump)
+        {
+            int key = pump.Number * 2 + (pump.Kind == HugePumpId ? 1 : 0);
+            if (!labels.TryGetValue(key, out var text)) labels.Add(key, text = (pump.Kind == HugePumpId ? "H.PROP " : "PROP ") + pump.Number.ToString("00"));
+            return text;
+        }
         public readonly Dictionary<int, PumpRecord> Items = new Dictionary<int, PumpRecord>();
         public bool Writable = true;
         public bool MigratedNumbers;
@@ -480,7 +488,9 @@ namespace JetPump
             if (old != null && old != pump) { old.PeerId = 0; old.Enabled = false; }
             box.PeerId = pump.Id;
             pump.PeerId = box.Id;
+#pragma warning disable SW059
             box.Wheel = "";
+#pragma warning restore SW059
             box.RequirePairChoice = false;
             pump.RequirePairChoice = false;
             pump.Enabled = false;
@@ -779,7 +789,11 @@ namespace JetPump
         {
             markers.Clear();
             if (!Plugin.Ready || !Plugin.ShowMarkers || !GameState.playing || PumpWorld.Loading || GameState.currentlyLoading || GameState.recovering)
-            { boatRoot = null; body = null; return; }
+            {
+                if ((object)boatRoot != null) boatRoot = null;
+                if ((object)body != null) body = null;
+                return;
+            }
             Transform target = GameState.currentBoat ? GameState.currentBoat.parent : GameState.lastBoat;
             if (target != boatRoot || !body) { boatRoot = target; body = target ? target.GetComponent<Rigidbody>() : null; }
             if (!body) return;
@@ -801,14 +815,22 @@ namespace JetPump
                 markers.Add(new Marker { Point = point, Direction = direction, Label = PumpState.Label(record) });
             }
         }
+        private static readonly GameObject[] anchorPrefab = new GameObject[2];
+        private static readonly Transform[] anchorPoint = new Transform[2];
         internal static bool TrySavedGeometry(PumpRecord record, Transform model, out Vector3 point, out Vector3 direction)
         {
             point = direction = Vector3.zero;
             if (!model || !record.HasPose) return false;
-            var prefab = record.Kind == PumpState.HugePumpId ? PumpAssets.HugePump : PumpAssets.Pump;
+            int kind = record.Kind == PumpState.HugePumpId ? 1 : 0;
+            var prefab = kind == 1 ? PumpAssets.HugePump : PumpAssets.Pump;
             if (!prefab) return false;
-            Transform anchor = null;
-            foreach (var child in prefab.GetComponentsInChildren<Transform>(true)) if (child.name == "ThrustPoint") { anchor = child; break; }
+            if (anchorPrefab[kind] != prefab)
+            {
+                anchorPrefab[kind] = prefab;
+                anchorPoint[kind] = null;
+                foreach (var child in prefab.GetComponentsInChildren<Transform>(true)) if (child.name == "ThrustPoint") { anchorPoint[kind] = child; break; }
+            }
+            var anchor = anchorPoint[kind];
             if (!anchor) return false;
             var rotation = new Quaternion(record.Qx, record.Qy, record.Qz, record.Qw).normalized;
             Vector3 local = new Vector3(record.X, record.Y, record.Z) + rotation * prefab.transform.InverseTransformPoint(anchor.position);
@@ -866,7 +888,9 @@ namespace JetPump
         }
         private void MakeDot()
         {
+#pragma warning disable SW058
             dot = new Texture2D(32, 32, TextureFormat.RGBA32, false) { name = "PropellerMarker", hideFlags = HideFlags.HideAndDontSave };
+#pragma warning restore SW058
             for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++)
             {
                 float distance = Vector2.Distance(new Vector2(x, y), new Vector2(15.5f, 15.5f));

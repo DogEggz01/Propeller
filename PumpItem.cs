@@ -6,8 +6,6 @@ using UnityEngine;
 
 namespace JetPump
 {
-    // Items, mounting, controls, pairing UI, carrying and Academy stock.
-
     public sealed class PumpItem : MonoBehaviour
     {
         internal ShipItem Item;
@@ -387,9 +385,12 @@ namespace JetPump
     internal sealed class PumpMount
     {
         private static readonly MethodInfo EnterBoat = AccessTools.Method(typeof(ShipItem), "EnterBoat");
-        private static readonly MethodInfo Targeter = AccessTools.Method(typeof(ShipItem), "SetUpTargeter");
+        private static readonly Action<ShipItem, Vector3, Quaternion, Mesh> Targeter = TargeterCall(AccessTools.Method(typeof(ShipItem), "SetUpTargeter"));
         private static readonly FieldInfo ItemSave = AccessTools.Field(typeof(ShipItem), "saveable");
         private static readonly FieldInfo TargeterActive = AccessTools.Field(typeof(GoPointerTargeter), "targeterActive");
+        private static readonly object TargeterOff = false;
+        private static Action<ShipItem, Vector3, Quaternion, Mesh> TargeterCall(MethodInfo method) => method == null ? null :
+            (Action<ShipItem, Vector3, Quaternion, Mesh>)Delegate.CreateDelegate(typeof(Action<ShipItem, Vector3, Quaternion, Mesh>), method, false);
         private static BoatEmbarkCollider[] boats;
         private static float nextBoatScan;
         private static readonly RaycastHit[] hits = new RaycastHit[64];
@@ -458,11 +459,12 @@ namespace JetPump
             foreach (var boat in Boats()) if (Usable(boat) && PumpWorld.BoatId(boat.transform.parent) == id) return boat;
             return null;
         }
-        private bool Raycast(Ray ray, float distance, out RaycastHit hit)
+        private const int PreviewLayers = Physics.DefaultRaycastLayers | Physics.IgnoreRaycastLayer;
+        private bool Raycast(Ray ray, float distance, int layers, out RaycastHit hit)
         {
-            int count = Physics.RaycastNonAlloc(ray, hits, distance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+            int count = Physics.RaycastNonAlloc(ray, hits, distance, layers, QueryTriggerInteraction.Ignore);
             // A crowded contact should not silently omit the nearest obstruction.
-            var buffer = count == hits.Length ? Physics.RaycastAll(ray, distance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) : hits;
+            var buffer = count == hits.Length ? Physics.RaycastAll(ray, distance, layers, QueryTriggerInteraction.Ignore) : hits;
             if (buffer != hits) count = buffer.Length;
             hit = default(RaycastHit);
             float nearest = float.PositiveInfinity;
@@ -470,6 +472,7 @@ namespace JetPump
             {
                 var c = buffer[i].collider;
                 if (!c || c.transform.IsChildOf(owner.transform) || (owner.Item.itemRigidbodyC && c.transform.IsChildOf(owner.Item.itemRigidbodyC.transform))) continue;
+                if (c.gameObject.layer == 2 && !(c.attachedRigidbody && c.attachedRigidbody.GetComponent<ItemRigidbody>())) continue;
                 if (buffer[i].distance < nearest) { nearest = buffer[i].distance; hit = buffer[i]; }
             }
             return hit.collider;
@@ -487,7 +490,7 @@ namespace JetPump
         {
             previewValid = false; position = Vector3.zero; rotation = Quaternion.identity;
             if (!proxy || !owner.Item.held || !PumpWorld.InputAllowed) return false;
-            if (!Raycast(new Ray(proxy.position, proxy.forward), 1.3f, out var hit) || hit.distance < .1f) return false;
+            if (!Raycast(new Ray(proxy.position, proxy.forward), 1.3f, PreviewLayers, out var hit) || hit.distance < .1f) return false;
             // Only a surface aboard a boat (its own or an item's) can create a powered-item mount.
             // Ordinary world geometry must remain a free drop, not a permanently pending boat claim.
             if (!ResolveSurface(hit.collider, true, out _)) return false;
@@ -562,12 +565,7 @@ namespace JetPump
             {
                 // A controller nailed anywhere aboard is mounted where it sits.
                 var frame = owner.Item.currentActualBoat;
-                var boat = FindSavedBoat(PumpWorld.BoatId(frame));
-                if (boat && Bind(boat, frame.InverseTransformPoint(owner.transform.position), Quaternion.Inverse(frame.rotation) * owner.transform.rotation))
-                {
-                    PumpWorld.State.Install(owner.Record, PumpWorld.BoatId(frame));
-                    CapturePose();
-                }
+                MountWhereItSits(FindSavedBoat(PumpWorld.BoatId(frame)), frame);
             }
             else if (!owner.Record.Mounted && LoadedFromSave && !recoveryChecked)
             {
@@ -575,18 +573,21 @@ namespace JetPump
                 // aligned against the hull, never onto an arbitrary nearby item.
                 recoveryChecked = true;
                 var inward = owner.transform.forward;
-                if (!Raycast(new Ray(owner.transform.position - inward * .05f, inward), .07f, out var hit) ||
+                if (!Raycast(new Ray(owner.transform.position - inward * .05f, inward), .07f, Physics.DefaultRaycastLayers, out var hit) ||
                     Vector3.Distance(hit.point, owner.transform.position) > .012f || Vector3.Dot(-hit.normal, inward) < .985f) return;
                 var boat = ResolveSurface(hit.collider, false, out var frame);
                 if (!boat || (owner.Saveable.GetParentObject() > 0 && owner.Saveable.GetParentObject() != PumpWorld.BoatId(boat.transform.parent))) return;
                 // This ray is in actual world space, not the walking-proxy frame.
                 if (frame != boat.transform.parent) return;
-                if (Bind(boat, frame.InverseTransformPoint(owner.transform.position), Quaternion.Inverse(frame.rotation) * owner.transform.rotation))
-                {
-                    PumpWorld.State.Install(owner.Record, PumpWorld.BoatId(boat.transform.parent));
-                    CapturePose();
-                }
+                MountWhereItSits(boat, frame);
             }
+        }
+        private bool MountWhereItSits(BoatEmbarkCollider boat, Transform frame)
+        {
+            if (!boat || !Bind(boat, frame.InverseTransformPoint(owner.transform.position), Quaternion.Inverse(frame.rotation) * owner.transform.rotation)) return false;
+            PumpWorld.State.Install(owner.Record, PumpWorld.BoatId(frame));
+            CapturePose();
+            return true;
         }
         // Set down after a ride: still nailed and attached on a boat, mounted where it now sits on that boat; let go or aboard
         // none, off the wall. Binding can fail while the carrier's last step settles, so it is tried for 50 ticks.
@@ -594,12 +595,7 @@ namespace JetPump
         {
             var frame = owner.Item.currentActualBoat;
             var boat = frame && owner.Item.nailed && owner.Item.itemRigidbodyC.attached ? FindSavedBoat(PumpWorld.BoatId(frame)) : null;
-            if (boat && Bind(boat, frame.InverseTransformPoint(owner.transform.position), Quaternion.Inverse(frame.rotation) * owner.transform.rotation))
-            {
-                PumpWorld.State.Install(owner.Record, PumpWorld.BoatId(frame));
-                CapturePose();
-                remountTries = 0;
-            }
+            if (MountWhereItSits(boat, frame)) remountTries = 0;
             else if (!boat || ++remountTries > 50) owner.Removed();
         }
         internal void CapturePose()
@@ -621,7 +617,9 @@ namespace JetPump
             item.transform.position = boat.transform.parent.TransformPoint(local);
             item.transform.rotation = boat.transform.parent.rotation * localRot;
             EnterBoat.Invoke(item, new object[] { boat.GetComponent<Collider>() });
+#pragma warning disable SW052
             proxy.attached = true;
+#pragma warning restore SW052
             proxy.GetBody().velocity = Vector3.zero;
             proxy.GetBody().angularVelocity = Vector3.zero;
             proxy.GetBody().isKinematic = true;
@@ -630,12 +628,12 @@ namespace JetPump
         }
         internal void ShowPreview(Vector3 position, Quaternion rotation)
         {
-            Targeter.Invoke(owner.Item, new object[] { position, rotation, owner.GetComponent<MeshFilter>().sharedMesh });
+            Targeter?.Invoke(owner.Item, position, rotation, owner.GetComponent<MeshFilter>().sharedMesh);
         }
         internal void HidePreview()
         {
             var targeter = owner.Item.held.GetTargeter();
-            if (targeter) TargeterActive.SetValue(targeter, false);
+            if (targeter) TargeterActive.SetValue(targeter, TargeterOff);
         }
     }
 
@@ -879,6 +877,10 @@ namespace JetPump
         private Vector2 scroll;
         // Enabled only while open: an idle OnGUI still costs a layout pass each frame.
         private static PairingMenu instance;
+        private static readonly GUILayoutOption[] RowHeight = { GUILayout.Height(38f) }, CancelHeight = { GUILayout.Height(32f) };
+        private static readonly string[] Sides = { "port", "centre", "starboard" };
+        private sealed class Row { internal int Number = -1, Kind, Side, Millimetres; internal string Text; }
+        private static readonly Dictionary<PumpItem, Row> rows = new Dictionary<PumpItem, Row>();
         internal static bool IsOpen => open;
         private void Awake() { instance = this; enabled = false; }
 
@@ -904,6 +906,7 @@ namespace JetPump
             if (!open) return;
             open = false;
             owner = null;
+            rows.Clear();
             if (instance) instance.enabled = false;
             GameState.inCursorMenu = previousCursor;
             MouseLook.ToggleMouseLook(previousMouse);
@@ -935,10 +938,7 @@ namespace JetPump
                 var oldBox = PumpWorld.State.Peer(pump.Record);
                 if (oldBox != null && oldBox.Id != owner.Record.Id && oldBox.Mounted) continue;
                 count++;
-                Vector3 local = owner.Item.currentActualBoat.InverseTransformPoint(pump.transform.position);
-                string side = local.x < -.1f ? "port" : local.x > .1f ? "starboard" : "centre";
-                string label = PumpState.Label(pump.Record) + " - " + side + " (fore/aft " + local.z.ToString("F1") + " m)";
-                if (GUILayout.Button(label, GUILayout.Height(38f)))
+                if (GUILayout.Button(RowText(pump, owner.Item.currentActualBoat.InverseTransformPoint(pump.transform.position)), RowHeight))
                 {
                     // Re-selecting the existing pair is not a request to reset it.
                     bool alreadyPaired = PumpWorld.State.Peer(owner.Record) == pump.Record;
@@ -949,8 +949,21 @@ namespace JetPump
             }
             if (count == 0) GUILayout.Label("No available propeller.");
             GUILayout.EndScrollView();
-            if (GUILayout.Button("Cancel", GUILayout.Height(32f))) Close();
+            if (GUILayout.Button("Cancel", CancelHeight)) Close();
             GUILayout.EndArea();
+        }
+        private static string RowText(PumpItem pump, Vector3 local)
+        {
+            int side = local.x < -.1f ? 0 : local.x > .1f ? 2 : 1, millimetres = Mathf.RoundToInt(local.z * 1000f);
+#pragma warning disable SW058
+            if (!rows.TryGetValue(pump, out var row)) rows.Add(pump, row = new Row());
+#pragma warning restore SW058
+            if (row.Number != pump.Record.Number || row.Kind != pump.Record.Kind || row.Side != side || row.Millimetres != millimetres)
+            {
+                row.Number = pump.Record.Number; row.Kind = pump.Record.Kind; row.Side = side; row.Millimetres = millimetres;
+                row.Text = PumpState.Label(pump.Record) + " - " + Sides[side] + " (fore/aft " + local.z.ToString("F1") + " m)";
+            }
+            return row.Text;
         }
     }
 
